@@ -143,47 +143,99 @@ impl SceneTexture {
     /// image count, mip count, then per mip `w, h, ?, uncompressed, compressed`
     /// followed by LZ4-compressed pixel data.
     pub fn parse(data: &[u8]) -> Option<Self> {
+        // some entries embed a plain PNG/JPEG payload inside the container
+        if let Some(png) = find(data, b"\x89PNG\r\n\x1a\n") {
+            if let Ok(img) = image::load_from_memory(&data[png..]) {
+                let rgba = img.to_rgba8();
+                return Some(Self {
+                    width: rgba.width(),
+                    height: rgba.height(),
+                    rgba: rgba.into_raw(),
+                });
+            }
+        }
+        if let Some(jpg) = find(data, &[0xFF, 0xD8, 0xFF]) {
+            if let Ok(img) = image::load_from_memory(&data[jpg..]) {
+                let rgba = img.to_rgba8();
+                return Some(Self {
+                    width: rgba.width(),
+                    height: rgba.height(),
+                    rgba: rgba.into_raw(),
+                });
+            }
+        }
         let texi = find(data, b"TEXI0001")?;
         let format = rd_u32(data, texi + 9)?;
-        let texb = find(data, b"TEXB0002").or_else(|| find(data, b"TEXB0003"))?;
-        let mut p = texb + 9; // after "TEXB000N\0"
-        let _images = rd_u32(data, p)?;
-        p += 4;
-        let _mips = rd_u32(data, p)?;
-        p += 4;
-        let width = rd_u32(data, p)?;
-        p += 4;
-        let height = rd_u32(data, p)?;
-        p += 4;
-        let _ = rd_u32(data, p)?;
-        p += 4;
-        let usize_ = rd_u32(data, p)? as usize;
-        p += 4;
-        let _csize = rd_u32(data, p)?;
-        p += 4;
-        let (raw, _used) = lz4_decompress(data.get(p..)?, usize_);
-        if raw.len() < usize_ {
-            return None;
+        let texb = find(data, b"TEXB0002")
+            .or_else(|| find(data, b"TEXB0003"))
+            .or_else(|| find(data, b"TEXB0004"))?;
+
+        // Header layouts differ between TEXB versions, so instead of trusting
+        // fixed offsets: try LZ4 starts in a small window and accept the first
+        // decode whose output size matches width*height*bpp for a plausible
+        // width/height found in the header area.
+        let header_start = texi + 9;
+        let header_end = (texb + 96).min(data.len());
+        let mut dims: Vec<(u32, u32)> = Vec::new();
+        let mut hp = header_start;
+        while hp + 8 <= header_end {
+            if let (Some(w), Some(h)) = (rd_u32(data, hp), rd_u32(data, hp + 4)) {
+                if w > 0 && h > 0 && w <= 16384 && h <= 16384 {
+                    dims.push((w, h));
+                }
+            }
+            hp += 4;
         }
+
+        let (width, height, raw) = 'outer: {
+            for start in texb + 9..header_end {
+                let trial_cap = 64 * 1024 * 1024;
+                let (out, _) = lz4_decompress(data.get(start..)?, trial_cap);
+                let n = out.len();
+                if n < 64 {
+                    continue;
+                }
+                for &(w, h) in &dims {
+                    let px = w as usize * h as usize;
+                    if px == 0 {
+                        continue;
+                    }
+                    // common encodings: RGBA, RG, R8, DXT5/R8, DXT1
+                    for (bpp, _) in [(4u64, ()), (2, ()), (1, ()), (0, ())] {
+                        let expect = if bpp == 0 { px / 2 } else { px * bpp as usize };
+                        if expect > 0 && n.abs_diff(expect) <= expect / 100 + 8 {
+                            break 'outer (w, h, out);
+                        }
+                    }
+                }
+            }
+            return None;
+        };
+
         let pixels = (width as usize) * (height as usize);
         let rgba = match format {
-            // 0 = RGBA8888 (verified: usize == w*h*4 and an alpha channel is present)
-            0 => raw[..pixels * 4].to_vec(),
-            // 1 = DXT5, 2 = DXT3, 3 = DXT1 (BCn block layouts)
+            // 0 = RGBA8888 (verified: usize == w*h*4 with an alpha channel)
+            0 => raw.get(..pixels * 4)?.to_vec(),
+            // 1 = DXT5, 2 = DXT3, 3 = DXT1
             1 => decode_bc3(&raw, width, height),
             2 => decode_bc2(&raw, width, height),
             3 => decode_bc1(&raw, width, height),
-            // 4 = R8 / 8 = RG88 / 9 = R8 masks seen in workshop packages
-            4 | 9 => raw[..pixels.min(raw.len())]
+            // 4 = R8, 8 = RG88, 9 = R8 masks
+            4 | 9 => raw
                 .iter()
+                .take(pixels)
                 .flat_map(|&v| [v, v, v, 255])
                 .collect(),
-            8 => raw[..pixels.min(raw.len() / 2) * 2]
+            8 => raw
                 .chunks_exact(2)
+                .take(pixels)
                 .flat_map(|c| [c[0], c[0], c[0], c[1]])
                 .collect(),
             _ => return None,
         };
+        if rgba.len() != pixels * 4 {
+            return None;
+        }
         Some(Self {
             width,
             height,

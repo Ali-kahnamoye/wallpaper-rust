@@ -11,6 +11,8 @@ struct ImageObject {
     origin: [f32; 2],
     size: [f32; 2],
     visible: bool,
+    tint: [f32; 3],
+    alpha: f32,
 }
 
 /// A configured particle emitter.
@@ -67,6 +69,14 @@ fn parse_vec3(s: &str) -> [f32; 3] {
     ]
 }
 
+fn parse_visible(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Object(o) => o.get("value").and_then(|x| x.as_bool()).unwrap_or(true),
+        _ => true,
+    }
+}
+
 fn parse_color(s: &str) -> [f32; 3] {
     let v = parse_vec3(s);
     [v[0].clamp(0.0, 1.0), v[1].clamp(0.0, 1.0), v[2].clamp(0.0, 1.0)]
@@ -119,7 +129,21 @@ impl SceneRenderer {
                     .and_then(|v| v.as_str())
                     .map(parse_vec2)
                     .unwrap_or([canvas_w, canvas_h]);
-                let visible = obj.get("visible").and_then(|v| v.as_bool()).unwrap_or(true);
+                let visible = obj
+                    .get("visible")
+                    .map(parse_visible)
+                    .unwrap_or(true);
+                let tint = obj
+                    .get("color")
+                    .and_then(|v| v.as_str())
+                    .map(parse_color)
+                    .unwrap_or([1.0, 1.0, 1.0]);
+                let alpha = obj.get("alpha").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                let scale = obj
+                    .get("scale")
+                    .and_then(|v| v.as_str())
+                    .map(parse_vec2)
+                    .unwrap_or([1.0, 1.0]);
                 // image object: model json -> material json -> textures list
                 if let Some(model_name) = obj.get("image").and_then(|v| v.as_str()) {
                     let model = pkg.get_json(model_name).unwrap_or(Value::Null);
@@ -137,6 +161,22 @@ impl SceneRenderer {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        if tex_names.is_empty() {
+                            // solid colour layer: no texture, paint the tint colour
+                            let mut rgba = vec![0u8; 4];
+                            rgba[0] = (tint[0] * 255.0) as u8;
+                            rgba[1] = (tint[1] * 255.0) as u8;
+                            rgba[2] = (tint[2] * 255.0) as u8;
+                            rgba[3] = 255;
+                            images.push(ImageObject {
+                                texture: SceneTexture { width: 1, height: 1, rgba },
+                                origin: [origin[0] * sx, origin[1] * sy],
+                                size: [size[0] * scale[0] * sx, size[1] * scale[1] * sy],
+                                visible,
+                                tint: [1.0, 1.0, 1.0],
+                                alpha,
+                            });
+                        }
                         for tn in tex_names {
                             // texture name is a material-local name like "F (17)":
                             // resolve it under materials/<name>.tex
@@ -152,12 +192,23 @@ impl SceneRenderer {
                                     break;
                                 }
                             }
+                            if found.is_none() {
+                                // fall back to any package entry whose stem matches
+                                if let Some(name) = pkg.list().into_iter().find(|n| {
+                                    n.ends_with(".tex")
+                                        && n.rsplit('/').next().map(|f| f.trim_end_matches(".tex")) == Some(tn.as_str())
+                                }) {
+                                    found = load_tex(name);
+                                }
+                            }
                             if let Some(texture) = found {
                                 images.push(ImageObject {
                                     texture,
                                     origin: [origin[0] * sx, origin[1] * sy],
-                                    size: [size[0] * sx, size[1] * sy],
+                                    size: [size[0] * scale[0] * sx, size[1] * scale[1] * sy],
                                     visible,
+                                    tint,
+                                    alpha,
                                 });
                             }
                         }
@@ -379,12 +430,15 @@ fn blit_texture(buf: &mut [u8], w: usize, h: usize, img: &ImageObject) {
             }
             let s = (v * tw + u) * 4;
             let d = (py * w + px) * 4;
-            let a = img.texture.rgba[s + 3] as f32 / 255.0;
+            if s + 3 >= img.texture.rgba.len() || d + 3 >= buf.len() {
+                continue;
+            }
+            let a = (img.texture.rgba[s + 3] as f32 / 255.0) * img.alpha;
             if a <= 0.0 {
                 continue;
             }
             for c in 0..3 {
-                let src = img.texture.rgba[s + c] as f32;
+                let src = img.texture.rgba[s + c] as f32 * img.tint[c];
                 let dst = buf[d + c] as f32;
                 buf[d + c] = (src * a + dst * (1.0 - a)) as u8;
             }
